@@ -54,6 +54,33 @@ class TokenizerModule(TypedDict):
     processor: Optional["ProcessorMixin"]
 
 
+def _apply_chatglm_loading_compat_patch() -> None:
+    """
+    ChatGLM/CodeGeeX4 在部分 transformers 版本下缺少 all_tied_weights_keys，
+    会在 from_pretrained 的显存预热阶段触发 AttributeError。
+    """
+    import transformers.modeling_utils as _mu
+
+    if getattr(_mu, "_pygro_chatglm_loading_patch_applied", False):
+        return
+
+    _orig_get_total_byte_count = _mu.get_total_byte_count
+
+    def _compat_get_total_byte_count(model, accelerator_device_map, hf_quantizer):  # type: ignore[no-untyped-def]
+        if not hasattr(model, "all_tied_weights_keys"):
+            tied_keys = getattr(model, "_tied_weights_keys", None)
+            if isinstance(tied_keys, dict):
+                model.all_tied_weights_keys = tied_keys
+            elif isinstance(tied_keys, (list, tuple, set)):
+                model.all_tied_weights_keys = {k: None for k in tied_keys}
+            else:
+                model.all_tied_weights_keys = {}
+        return _orig_get_total_byte_count(model, accelerator_device_map, hf_quantizer)
+
+    _mu.get_total_byte_count = _compat_get_total_byte_count
+    _mu._pygro_chatglm_loading_patch_applied = True
+
+
 def _get_init_kwargs(model_args: "ModelArguments") -> dict[str, Any]:
     r"""Get arguments to load config/tokenizer/model.
 
@@ -126,7 +153,11 @@ def load_tokenizer(model_args: "ModelArguments") -> "TokenizerModule":
 def load_config(model_args: "ModelArguments") -> "PretrainedConfig":
     r"""Load model config."""
     init_kwargs = _get_init_kwargs(model_args)
-    return AutoConfig.from_pretrained(model_args.model_name_or_path, **init_kwargs)
+    config = AutoConfig.from_pretrained(model_args.model_name_or_path, **init_kwargs)
+    # ChatGLM/CodeGeeX4 仅提供 seq_length，部分实现会直接读取 max_length。
+    if not hasattr(config, "max_length") and hasattr(config, "seq_length"):
+        config.__dict__["max_length"] = getattr(config, "seq_length")
+    return config
 
 
 def load_model(
@@ -139,6 +170,8 @@ def load_model(
     r"""Load pretrained model."""
     init_kwargs = _get_init_kwargs(model_args)
     config = load_config(model_args)
+    if getattr(config, "model_type", None) == "chatglm":
+        _apply_chatglm_loading_compat_patch()
     patch_config(config, tokenizer, model_args, init_kwargs, is_trainable)
     apply_liger_kernel(config, model_args, is_trainable, require_logits=(finetuning_args.stage not in ["pt", "sft"]))
 

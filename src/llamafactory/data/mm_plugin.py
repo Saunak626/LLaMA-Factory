@@ -26,7 +26,10 @@ from typing import TYPE_CHECKING, BinaryIO, Literal, NotRequired, Optional, Type
 
 import numpy as np
 import torch
-import torchaudio
+try:
+    import torchaudio
+except (ImportError, OSError):
+    torchaudio = None
 from transformers.image_utils import get_image_size, is_valid_image, to_numpy_array
 from transformers.models.mllama.processing_mllama import (
     convert_sparse_cross_attention_mask_to_dense,
@@ -310,6 +313,8 @@ class MMPluginMixin:
         results, sampling_rates = [], []
         for audio in audios:
             if not isinstance(audio, np.ndarray):
+                if torchaudio is None:
+                    raise RuntimeError("torchaudio is required for audio processing but is not installed.")
                 audio, sr = torchaudio.load(audio)
                 if audio.shape[0] > 1:
                     audio = audio.mean(dim=0, keepdim=True)
